@@ -38,13 +38,43 @@ else
 fi
 chown root:root "$DIR/.env"; chmod 600 "$DIR/.env"
 
+# Bring an existing .env up to the current .env.example layout (values kept, new keys added
+# with their defaults, unknown keys moved to the end). Backup only when something changes.
+python3 -B - "$DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import ddns_cf as d
+env = sys.argv[1] + "/.env"
+r = d.migrate_env(env, sys.argv[1] + "/.env.example")
+if not r["changed"]:
+    print("    .env already matches the current format")
+    sys.exit(0)
+print("    .env migrated to the current format (%d new setting(s) added with defaults)" % len(r["added"]))
+print("    backup: %s" % r["backup"])
+if r["unknown"]:
+    print("    !! unknown keys kept at the end of .env: %s" % ", ".join(r["unknown"]))
+PY
+
 echo "==> Installing systemd unit"
 install -m 644 "$SRC/ddns-cf.service" /etc/systemd/system/$APP.service
 systemctl daemon-reload
 systemctl enable $APP.service >/dev/null
 echo "    enabled on boot"
 
-if grep -qE '^CF_API_TOKEN=(your_|$)|^CF_RECORDS=.*example\.com' "$DIR/.env"; then
+# Is DDNS enabled? Ask ddns_cf.py itself so .env parsing matches exactly.
+ddns_on=1
+if ! python3 -B - "$DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import ddns_cf as d
+sys.exit(0 if d.b(d.load_env(sys.argv[1] + "/.env"), "DDNS_ENABLE") else 1)
+PY
+then
+  ddns_on=0
+  echo "    DDNS disabled (DDNS_ENABLE), skipping Cloudflare placeholder check"
+fi
+
+if ((ddns_on)) && grep -qE '^CF_API_TOKEN=(your_|$)|^CF_RECORDS=.*example\.com' "$DIR/.env"; then
   echo
   echo "!! $DIR/.env still has placeholder values. Edit it, then run:"
   echo "   ddns-cf check && systemctl restart $APP"

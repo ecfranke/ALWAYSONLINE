@@ -19,17 +19,43 @@ Cloudflare DDNS + network watchdog for Debian / Ubuntu VPS. Pure Python 3 standa
   恢复成功后立即强制跑一次 DDNS。
 - **systemd 服务 + 开机自启**：`ddns-cf.service`，崩溃自动重启，日志进 journald。
 
+## 功能开关
+
+所有功能都可以在 `.env` 里单独关掉，不写就是默认值（除了重启机器，其他默认全开）：
+
+| 开关 | 作用 |
+| --- | --- |
+| `DDNS_ENABLE` | Cloudflare DDNS；关掉后不需要填 `CF_*` |
+| `WATCHDOG_ENABLE` | 掉线检测 + 自动恢复 |
+| `RECOVER_PPP` / `RECOVER_DHCP` / `RECOVER_RESTART` | 恢复流程第 0 / 1 / 2 级：PPP 重拨、DHCP 续租、重启网络 |
+| `REBOOT_ON_FAILURE` | 第 3 级：多轮失败后重启机器（默认 `false`） |
+| `PPP_ENABLE` | PPPoE 管理，`auto` / `true` / `false` |
+| `PPP_FORCE_ROUTE` | 强制 IPv4 默认路由走 ppp0 |
+| `PPP_KILL_EXTRA` | 结束 ppp1 等多余的 ppp 接口 |
+| `PPP_DHCP_FALLBACK` | 拨不上时回落 DHCP（关掉后 ppp0 在线但不通也不会挂断它） |
+
+三个总开关（`DDNS_ENABLE`、`WATCHDOG_ENABLE`、`PPP_ENABLE`）全关时服务会直接报错退出。`ddns-cf check` 第二行会列出当前开启了哪些功能。
+
 ## 安装
 
 ```bash
 scp -r DDNS_CF root@your-vps:/root/
 ssh root@your-vps
 cd /root/DDNS_CF
-cp .env.example .env && nano .env      # 填 CF_API_TOKEN、CF_RECORDS
+cp .env.example .env && nano .env      # 填 CF_API_TOKEN、CF_RECORDS（不用 DDNS 就设 DDNS_ENABLE=false）
 sudo bash install.sh
 ```
 
 Cloudflare Token 权限：`Zone → DNS → Edit`（如果不填 `CF_ZONE_ID`，还需要 `Zone → Zone → Read`）。
+
+### 更新
+
+拉取新代码后再跑一次 `sudo bash install.sh`。已有的 `/opt/ddns-cf/.env` 不会被覆盖，但会自动按新版 `.env.example` 的格式重排：
+
+- 你设过的值原样保留；
+- 新版本加的配置项用默认值补上（默认值和不写时一样，行为不变）；
+- 模板里没有的项放到文件末尾「Other settings (kept by migration)」一节，不认识的键会在安装输出里提示；
+- 只有真的有改动时才会改，改之前备份成 `/opt/ddns-cf/.env.bak.<日期-时间>`。
 
 ## 常用命令
 

@@ -19,6 +19,13 @@ Features
        L3  reboot            (optional, off by default)
   5. Designed to run as a systemd service (see ddns-cf.service / install.sh).
 
+Every feature can be switched off in .env (all on by default):
+  DDNS_ENABLE        Cloudflare DDNS (CF_* settings only needed when on)
+  WATCHDOG_ENABLE    connectivity checks + recovery; sub-steps RECOVER_PPP / RECOVER_DHCP /
+                     RECOVER_RESTART / REBOOT_ON_FAILURE
+  PPP_ENABLE         PPPoE management (auto | true | false); sub-features PPP_FORCE_ROUTE /
+                     PPP_KILL_EXTRA / PPP_DHCP_FALLBACK
+
 Pure Python 3 standard library (3.8+). No pip packages needed.
 
 Usage
@@ -45,13 +52,23 @@ import urllib.error
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 log = logging.getLogger("ddns-cf")
 _stop = False  # set by SIGTERM / SIGINT
 
 # ─────────────────────────────── .env handling ────────────────────────────────
 
 DEFAULTS = {
+    # ---- feature switches (all on by default) ----
+    "DDNS_ENABLE": "true",       # Cloudflare DDNS
+    "WATCHDOG_ENABLE": "true",   # connectivity checks + automatic recovery
+    "RECOVER_PPP": "true",       #   recovery step L0: PPP redial (only if PPP is enabled)
+    "RECOVER_DHCP": "true",      #   recovery step L1: DHCP renew
+    "RECOVER_RESTART": "true",   #   recovery step L2: restart networking
+    "PPP_FORCE_ROUTE": "true",   # PPP: force the IPv4 default route onto PPP_IFACE
+    "PPP_KILL_EXTRA": "true",    # PPP: terminate pppd behind any other pppN (ppp1...)
+    "PPP_DHCP_FALLBACK": "true", # PPP: when dialing fails, fall back to DHCP on NET_IFACE
+    # ---- Cloudflare DDNS ----
     "CF_API_TOKEN": "",
     "CF_ZONE_ID": "",            # optional; looked up from the record name if empty
     "CF_RECORDS": "",            # comma separated FQDNs, e.g. home.example.com,vps.example.com
@@ -79,7 +96,7 @@ DEFAULTS = {
     "PPP_ROUTE_METRIC": "0",     # metric of the default route via PPP_IFACE
     "RECOVERY_WAIT": "20",       # seconds to wait after each recovery step before re-checking
     "RECOVERY_COOLDOWN": "300",  # seconds between full recovery rounds
-    "REBOOT_ON_FAILURE": "false",
+    "REBOOT_ON_FAILURE": "false",  # recovery step L3: reboot (off by default)
     "REBOOT_AFTER_ROUNDS": "3",  # failed recovery rounds before reboot (if enabled)
     "BOOT_GRACE": "60",          # don't start recovery within N seconds of service start
     "HTTP_TIMEOUT": "15",
@@ -128,6 +145,77 @@ def i(cfg, k) -> int:
 
 def lst(cfg, k) -> List[str]:
     return [x.strip() for x in str(cfg.get(k, "")).split(",") if x.strip()]
+
+
+def _env_kv(line: str) -> Optional[Tuple[str, str]]:
+    """(KEY, raw value) for an active `KEY=value` line, else None. Raw value keeps quotes / comments."""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return None
+    if s.startswith("export "):
+        s = s[7:].lstrip()
+    if "=" not in s:
+        return None
+    k, v = s.split("=", 1)
+    k = k.strip()
+    return (k, v.strip()) if k else None
+
+
+def migrate_env(env_path: str, template_path: str) -> Dict[str, object]:
+    """Rewrite env_path in the layout of template_path (order, sections, comments), keeping every
+    value the user set. Keys missing from the user's file get the template value (= built-in
+    default, so behaviour does not change). Keys the template doesn't have are kept in a section
+    at the end. A timestamped backup is written only when something actually changes.
+    Used by install.sh when updating."""
+    with open(env_path, encoding="utf-8") as f:
+        old_text = f.read()
+    user: Dict[str, str] = {}
+    for line in old_text.splitlines():
+        kv = _env_kv(line)
+        if kv:
+            user[kv[0]] = kv[1]                 # last one wins, same as load_env
+    out, used, added = [], set(), []
+    with open(template_path, encoding="utf-8") as f:
+        for line in f.read().splitlines():
+            kv = _env_kv(line)
+            if kv is None:
+                out.append(line.rstrip())
+                continue
+            k = kv[0]
+            if k in used:                       # duplicate in template: emit once
+                continue
+            used.add(k)
+            if k in user:
+                out.append("%s=%s" % (k, user[k]))
+            else:
+                out.append(line.strip())
+                added.append(k)
+    extra = [k for k in user if k not in used]
+    if extra:
+        while out and not out[-1].strip():
+            out.pop()
+        out += ["", "# ───────── Other settings (kept by migration) ─────────"]
+        out += ["%s=%s" % (k, user[k]) for k in extra]
+    new_text = "\n".join(out).rstrip("\n") + "\n"
+    res: Dict[str, object] = {"changed": new_text != old_text, "backup": None, "added": added,
+                              "unknown": [k for k in extra if k not in DEFAULTS]}
+    if not res["changed"]:
+        return res
+    st = os.stat(env_path)
+    backup = "%s.bak.%s" % (env_path, time.strftime("%Y%m%d-%H%M%S"))
+    tmp = env_path + ".migrate.tmp"
+    for path, text in ((backup, old_text), (tmp, new_text)):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(path, 0o600)
+        try:
+            os.chown(path, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+    os.replace(tmp, env_path)
+    res["backup"] = backup
+    return res
 
 
 # ─────────────────────────────── HTTP helpers ─────────────────────────────────
@@ -529,6 +617,10 @@ class Watchdog:
         mode = str(cfg.get("PPP_ENABLE", "auto")).strip().lower()
         self.ppp = os.path.isfile(os.path.join("/etc/ppp/peers", self.provider)) if mode == "auto" \
             else b(cfg, "PPP_ENABLE")
+        self.force_route = b(cfg, "PPP_FORCE_ROUTE")
+        self.kill_extra = b(cfg, "PPP_KILL_EXTRA")
+        self.dhcp_fallback = b(cfg, "PPP_DHCP_FALLBACK")
+        self.watchdog = b(cfg, "WATCHDOG_ENABLE")
         self.uplink: Optional[str] = None     # "ppp" | "dhcp" (None until first decision / PPP disabled)
         self.last_dial = 0.0
         self.ppp_ip: Optional[str] = None     # last seen IPv4 on PPP_IFACE (new IP -> force DDNS)
@@ -557,6 +649,8 @@ class Watchdog:
 
     def kill_extra_ppp(self) -> None:
         """Only PPP_IFACE may exist: terminate the pppd behind any other pppN (e.g. a stray ppp1)."""
+        if not self.kill_extra:
+            return
         extras = [n for n in ppp_ifaces() if n != self.ppp_if]
         if not extras:
             return
@@ -620,7 +714,7 @@ class Watchdog:
     # ---- routes ----
     def ensure_ppp_route(self) -> None:
         """Make PPP_IFACE the IPv4 default route; other default routes are kept as backups."""
-        if route_dev(self.probe) == self.ppp_if:
+        if not self.force_route or route_dev(self.probe) == self.ppp_if:
             return
         metric = i(self.cfg, "PPP_ROUTE_METRIC")
         for r in default_routes():
@@ -652,6 +746,9 @@ class Watchdog:
         log.warning("route: could not keep '%s' as backup; it will be replaced", " ".join(r))
 
     def fallback_dhcp(self) -> None:
+        if not self.dhcp_fallback:
+            log.warning("uplink: PPP unavailable (PPP_DHCP_FALLBACK=false, not touching DHCP)")
+            return
         dev = route_dev(self.probe)
         if dev and not dev.startswith("ppp"):
             log.warning("uplink: PPP unavailable, traffic now via %s (DHCP fallback)", dev)
@@ -769,9 +866,15 @@ class Watchdog:
         log.warning("network DOWN — starting recovery (uplink=%s, dhcp iface=%s, stack=%s)",
                     self.uplink or "-", iface, ",".join(k for k, v in st.items() if v) or "unknown")
         wait = i(self.cfg, "RECOVERY_WAIT")
-        steps = [("PPP redial", self.step_ppp)] if self.ppp else []
-        steps += [("DHCP renew", lambda: self.step_dhcp(st, iface)),
-                  ("network restart", lambda: self.step_restart(st, iface))]
+        steps = []
+        if self.ppp and b(self.cfg, "RECOVER_PPP"):
+            steps.append(("PPP redial", self.step_ppp))
+        if b(self.cfg, "RECOVER_DHCP"):
+            steps.append(("DHCP renew", lambda: self.step_dhcp(st, iface)))
+        if b(self.cfg, "RECOVER_RESTART"):
+            steps.append(("network restart", lambda: self.step_restart(st, iface)))
+        if not steps:
+            log.warning("all recovery steps are disabled (RECOVER_PPP / RECOVER_DHCP / RECOVER_RESTART)")
         for name, step in steps:
             if _stop:
                 return False
@@ -785,7 +888,7 @@ class Watchdog:
             if self.online():
                 log.warning("network RESTORED after %s (uplink %s)", name, self.uplink or iface)
                 return True
-            if step == self.step_ppp:
+            if step == self.step_ppp and self.dhcp_fallback:
                 # PPP has an address but no internet: hang up so the DHCP route takes over
                 log.warning("PPP: %s is up but offline, hanging up and falling back to DHCP", self.ppp_if)
                 sh(["poff", self.provider], 15)
@@ -801,6 +904,8 @@ class Watchdog:
         """One watchdog cycle. Returns True when the uplink changed or the network was just
         restored (the caller then forces a DDNS sync)."""
         changed = self.select_uplink()
+        if not self.watchdog:
+            return changed
         if self.online():
             if self.fails:
                 log.info("network OK again after %d failed checks", self.fails)
@@ -833,6 +938,25 @@ def _on_signal(signum, _frame):
     _stop = True
 
 
+def features(cfg, wd: Watchdog) -> str:
+    def onoff(v):
+        return "on" if v else "off"
+    parts = ["ddns=" + onoff(b(cfg, "DDNS_ENABLE"))]
+    if wd.watchdog:
+        steps = [n for k, n in (("RECOVER_PPP", "ppp"), ("RECOVER_DHCP", "dhcp"), ("RECOVER_RESTART", "restart"),
+                                ("REBOOT_ON_FAILURE", "reboot"))
+                 if b(cfg, k) and (n != "ppp" or wd.ppp)]
+        parts.append("watchdog=on[%s]" % ",".join(steps or ["no recovery"]))
+    else:
+        parts.append("watchdog=off")
+    if wd.ppp:
+        parts.append("ppp=on[%s via %s, route=%s, kill-extra=%s, dhcp-fallback=%s]" % (
+            wd.ppp_if, wd.provider, onoff(wd.force_route), onoff(wd.kill_extra), onoff(wd.dhcp_fallback)))
+    else:
+        parts.append("ppp=off")
+    return " ".join(parts)
+
+
 def validate(cfg, need_cf=True):
     errs = []
     if need_cf:
@@ -845,47 +969,61 @@ def validate(cfg, need_cf=True):
 
 
 def cmd_run(cfg):
-    validate(cfg)
+    ddns_on = b(cfg, "DDNS_ENABLE")
+    validate(cfg, need_cf=ddns_on)
+    wd = Watchdog(cfg)
+    if not (ddns_on or wd.watchdog or wd.ppp):
+        raise SystemExit("nothing to do: DDNS_ENABLE, WATCHDOG_ENABLE and PPP_ENABLE are all off")
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
-    ddns, wd = DDNS(cfg), Watchdog(cfg)
-    log.info("ddns-cf %s started: records=%s, check every %ss (%s), DDNS every %ss, PPP %s",
-             VERSION, ",".join(lst(cfg, "CF_RECORDS")), cfg["CHECK_INTERVAL"], wd.method, cfg["DDNS_INTERVAL"],
-             "%s via %s, redial every %ss" % (wd.ppp_if, wd.provider, cfg["PPP_RETRY_INTERVAL"])
-             if wd.ppp else "disabled")
-    if wd.ppp and os.geteuid() != 0:
-        log.warning("not running as root: PPP dialing and route changes will fail")
+    ddns = DDNS(cfg) if ddns_on else None
+    log.info("ddns-cf %s started: %s", VERSION, features(cfg, wd))
+    if ddns:
+        log.info("DDNS: records=%s, every %ss", ",".join(lst(cfg, "CF_RECORDS")), cfg["DDNS_INTERVAL"])
+    if wd.watchdog:
+        log.info("watchdog: check every %ss (%s)", cfg["CHECK_INTERVAL"], wd.method)
+    if wd.ppp:
+        log.info("PPP: redial every %ss while %s is down", cfg["PPP_RETRY_INTERVAL"], wd.ppp_if)
+    if (wd.ppp or wd.watchdog) and os.geteuid() != 0:
+        log.warning("not running as root: PPP dialing, route changes and recovery will fail")
     next_ddns = 0.0
     while not _stop:
         force = wd.tick()
         now = time.time()
-        if force or (now >= next_ddns and wd.fails == 0):
+        if ddns and (force or (now >= next_ddns and wd.fails == 0)):
             try:
                 ddns.run(force=force or next_ddns == 0.0)
             except Exception as e:  # noqa: BLE001
                 log.error("DDNS error: %s", e)
             next_ddns = now + i(cfg, "DDNS_INTERVAL")
-        nap(wd.sleep_hint(i(cfg, "CHECK_INTERVAL")))
+        if wd.watchdog or wd.ppp:
+            nap(wd.sleep_hint(i(cfg, "CHECK_INTERVAL")))
+        else:                                   # DDNS only: just wait for the next DDNS run
+            nap(max(1.0, next_ddns - time.time()))
     log.info("stopped")
 
 
 def cmd_ddns(cfg):
+    if not b(cfg, "DDNS_ENABLE"):
+        raise SystemExit("DDNS is disabled (DDNS_ENABLE=false)")
     validate(cfg)
     sys.exit(0 if DDNS(cfg).run(force=True) else 1)
 
 
 def cmd_check(cfg):
-    print("ddns-cf", VERSION)
-    print("records     :", ", ".join(lst(cfg, "CF_RECORDS")) or "(none)")
-    print("token       :", ("set (%d chars)" % len(cfg["CF_API_TOKEN"])) if cfg.get("CF_API_TOKEN") else "NOT SET")
-    if cfg.get("CF_API_TOKEN"):
-        try:
-            r = Cloudflare(cfg).verify_token()
-            print("token check :", r.get("status"))
-        except Exception as e:  # noqa: BLE001
-            print("token check : FAILED -", e)
     st = detect_stack()
     wd = Watchdog(cfg)
+    print("ddns-cf", VERSION)
+    print("features    :", features(cfg, wd))
+    if b(cfg, "DDNS_ENABLE"):
+        print("records     :", ", ".join(lst(cfg, "CF_RECORDS")) or "(none)")
+        print("token       :", ("set (%d chars)" % len(cfg["CF_API_TOKEN"])) if cfg.get("CF_API_TOKEN") else "NOT SET")
+        if cfg.get("CF_API_TOKEN"):
+            try:
+                r = Cloudflare(cfg).verify_token()
+                print("token check :", r.get("status"))
+            except Exception as e:  # noqa: BLE001
+                print("token check : FAILED -", e)
     if wd.ppp:
         up = wd.ppp_up()
         print("ppp         : enabled (provider=%s, iface=%s, redial every %ss)"
@@ -894,7 +1032,8 @@ def cmd_check(cfg):
               "| pppd pids:", pppd_pids(wd.provider) or "none", "| pon:", shutil.which("pon") or "NOT FOUND")
         extras = [n for n in ppp_ifaces() if n != wd.ppp_if]
         if extras:
-            print("ppp extras  :", ", ".join(extras), "(will be terminated)")
+            print("ppp extras  :", ", ".join(extras),
+                  "(will be terminated)" if wd.kill_extra else "(left alone, PPP_KILL_EXTRA=false)")
     else:
         print("ppp         : disabled (PPP_ENABLE=%s, /etc/ppp/peers/%s %s)"
               % (cfg.get("PPP_ENABLE"), wd.provider,
